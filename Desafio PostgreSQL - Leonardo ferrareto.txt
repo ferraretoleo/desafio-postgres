@@ -1,0 +1,218 @@
+1.Identifique as chaves primárias e estrangeiras necessárias para garantir a integridade referencial. Defina-as corretamente.
+
+ALTER TABLE tenant
+    ADD CONSTRAINT pk_tenant PRIMARY KEY (id);
+
+ALTER TABLE person
+    ADD CONSTRAINT pk_person PRIMARY KEY (id);
+
+ALTER TABLE institution
+    ADD CONSTRAINT pk_institution PRIMARY KEY (id),
+    ADD CONSTRAINT fk_institution_tenant
+        FOREIGN KEY (tenant_id) REFERENCES tenant (id);
+
+ALTER TABLE course
+    ADD CONSTRAINT pk_course PRIMARY KEY (id),
+    ADD CONSTRAINT fk_course_tenant
+        FOREIGN KEY (tenant_id) REFERENCES tenant (id),
+    ADD CONSTRAINT fk_course_institution
+        FOREIGN KEY (institution_id) REFERENCES institution (id);
+
+ALTER TABLE enrollment
+    ADD CONSTRAINT pk_enrollment PRIMARY KEY (id),
+    ADD CONSTRAINT fk_enrollment_tenant
+        FOREIGN KEY (tenant_id) REFERENCES tenant (id),
+    ADD CONSTRAINT fk_enrollment_institution
+        FOREIGN KEY (institution_id) REFERENCES institution (id),
+    ADD CONSTRAINT fk_enrollment_person
+        FOREIGN KEY (person_id) REFERENCES person (id);
+
+
+2.Construa índices que consideras essenciais para operações básicas do banco e de consultas possíveis para a estrutura sugerida.
+
+CREATE INDEX idx_person_name ON person (name);
+CREATE INDEX idx_person_birth_date ON person (birth_date);
+CREATE INDEX idx_person_metadata_gin ON person USING gin (metadata jsonb_path_ops);
+
+CREATE INDEX idx_institution_tenant ON institution (tenant_id);
+
+CREATE INDEX idx_course_tenant_institution ON course (tenant_id, institution_id);
+CREATE INDEX idx_course_name ON course (name);
+
+CREATE INDEX idx_enrollment_tenant_institution_course ON enrollment (tenant_id, institution_id, course_id);
+CREATE INDEX idx_enrollment_person ON enrollment (person_id);
+CREATE INDEX idx_enrollment_tenant_institution_person ON enrollment (tenant_id, institution_id, person_id);
+CREATE INDEX idx_enrollment_status ON enrollment (status);
+CREATE INDEX idx_enrollment_enrollment_date ON enrollment (enrollment_date);
+
+
+3.Considere que em enollment só pode existir um único person_id por tenant e institution. Mas institution poderá ser nulo. Como garantir a integridade desta regra?
+
+ALTER TABLE enrollment
+    ADD CONSTRAINT uq_enrollment_tenant_inst_person
+        UNIQUE (tenant_id, institution_id, person_id);
+
+/* regra de negócio exigir que também só exista uma matrícula quando institution_id é nulo (ou seja, no máximo uma por (tenant_id, person_id) com institution nula) */
+
+-- Casos com institution_id NÃO nulo
+CREATE UNIQUE INDEX uq_enroll_tenant_inst_person_notnull
+    ON enrollment (tenant_id, institution_id, person_id)
+    WHERE institution_id IS NOT NULL;
+
+-- Casos com institution_id nulo: garante unicidade por (tenant_id, person_id)
+CREATE UNIQUE INDEX uq_enroll_tenant_person_nullinst
+    ON enrollment (tenant_id, person_id)
+    WHERE institution_id IS NULL;
+
+
+4.Caso eu queira incluir conceitos de exclusão lógica na tabela enrollment. Como eu poderia fazer? Quais as alterações necessárias nas definições anteriores?
+
+ALTER TABLE enrollment
+    ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    ADD COLUMN deleted_at TIMESTAMPTZ;
+
+/* impedir “reativar” lógica criando duplicidade com os índices únicos */
+
+CREATE UNIQUE INDEX uq_enroll_tenant_inst_person_notnull
+    ON enrollment (tenant_id, institution_id, person_id)
+    WHERE institution_id IS NOT NULL AND is_active = TRUE;
+
+CREATE UNIQUE INDEX uq_enroll_tenant_person_nullinst
+    ON enrollment (tenant_id, person_id)
+    WHERE institution_id IS NULL AND is_active = TRUE;
+
+
+5.Construa uma consulta que retorne o número de matrículas por curso em uma determinada instituição.Filtre por tenant_id e institution_id obrigatoriamente. Filtre também por uma busca qualquer -full search - no campo metadata da tabela person que contém informações adicionais no formato JSONB. Considere aqui também a exclusão lógica e exiba somente registros válidos.
+
+SELECT c.id as course_id,
+       c.name   as course_name,
+       COUNT(*) as enrollment_count
+FROM enrollment e
+INNER JOIN course c  ON c.id = e.course_id
+                    AND c.tenant_id = e.tenant_id
+                    AND c.institution_id = e.institution_id
+INNER JOIN person p  ON p.id = e.person_id
+WHERE e.is_active = TRUE
+  AND c.tenant_id  = :tenant_id
+  AND c.institution_id = :institution_id
+  AND p.metadata @> :metadata_filter::jsonb
+GROUP BY c.id, c.name;
+
+
+6.Construa uma consulta que retorne os alunos de um curso em uma tenant e institution específicos. Esta é uma consulta para atender a requisição que tem por objetivo alimentar uma listagem de alunos em determinado curso. Tenha em mente que poderá retornar um número grande de registros por se tratar de um curso EAD. Use boas práticas. Considere aqui também a exclusão lógica e exiba somente registros válidos.
+
+SELECT e.id   AS enrollment_id,
+       p.id   AS person_id,
+       p.name AS person_name,
+       p.birth_date,
+       e.enrollment_date,
+       e.status
+FROM enrollment e
+INNER JOIN person p ON p.id = e.person_id
+WHERE e.is_active      = TRUE
+  AND e.tenant_id      = :tenant_id
+  AND e.institution_id = :institution_id
+  AND e.course_id      = :course_id
+
+
+/* Pode ocorrer casos do índice ser necessário para melhor desempenho da consulta /*
+CREATE INDEX idx_enrollment_valid_course_list
+    ON enrollment (is_active, tenant_id, institution_id, course_id, id);
+
+
+
+8.Suponha que decidimos particionar a tabela enrollment. Desenvolva esta ideia. Reescreva a definição da tabela por algum critério que julgues adequado. Faça todos os ajustes necessários e comente-os.
+
+CREATE TABLE enrollment (
+    id SERIAL,
+    tenant_id INTEGER NOT NULL,
+    institution_id INTEGER,
+    course_id INTEGER NOT NULL,
+    person_id INTEGER NOT NULL,
+    enrollment_date DATE NOT NULL,
+    status VARCHAR(20) NOT NULL,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    deleted_at TIMESTAMPTZ,
+    CONSTRAINT pk_enrollment PRIMARY KEY (id),
+    CONSTRAINT fk_enrollment_tenant
+        FOREIGN KEY (tenant_id) REFERENCES tenant (id),
+    CONSTRAINT fk_enrollment_institution
+        FOREIGN KEY (institution_id) REFERENCES institution (id),
+    CONSTRAINT fk_enrollment_person
+        FOREIGN KEY (person_id) REFERENCES person (id)
+) PARTITION BY RANGE (tenant_id);
+
+
+/* Criação das Partições por Ano */
+
+CREATE TABLE enrollment_2022
+    PARTITION OF enrollment
+    FOR VALUES FROM ('2022-01-01') TO ('2023-01-01');
+
+CREATE TABLE enrollment_2023
+    PARTITION OF enrollment
+    FOR VALUES FROM ('2023-01-01') TO ('2024-01-01');
+
+CREATE TABLE enrollment_2024
+    PARTITION OF enrollment
+    FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+
+CREATE TABLE enrollment_2025
+    PARTITION OF enrollment
+    FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+
+CREATE TABLE enrollment_2026
+    PARTITION OF enrollment
+    FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+
+
+/* Índices para partições */
+
+CREATE UNIQUE INDEX uq_enroll_2024_tenant_inst_person_notnull
+    ON enrollment_2024 (tenant_id, institution_id, person_id)
+    WHERE institution_id IS NOT NULL AND is_active = TRUE;
+
+CREATE UNIQUE INDEX uq_enroll_2024_tenant_person_nullinst
+    ON enrollment_2024 (tenant_id, person_id)
+    WHERE institution_id IS NULL AND is_active = TRUE;
+
+CREATE INDEX idx_enroll_2024_valid_course_list
+    ON enrollment_2024 (is_active, tenant_id, institution_id, course_id, id);
+
+
+8.Sinta-se a vontade para sugerir e aplicar qualquer ajuste que achares relevante. Comente-os
+
+Alguns refinamentos úteis:
+
+- Tornar colunas essenciais NOT NULL:
+	- tenant_id em institution, course, enrollment.
+	- institution_id em course.
+	- course_id, person_id, enrollment_date, status em enrollment.
+
+- Criar tipos enumerados ou check para status:
+
+CREATE TYPE enrollment_status AS ENUM ('ACTIVE','CANCELLED','COMPLETED');
+
+ALTER TABLE enrollment
+    ALTER COLUMN status TYPE enrollment_status
+    USING status::enrollment_status;
+
+
+ALTER TABLE enrollment
+    ADD COLUMN created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    ADD COLUMN updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+
+CREATE OR REPLACE FUNCTION set_updated_at()
+RETURNS trigger AS $$
+BEGIN
+    NEW.updated_at := now();
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_enrollment_set_updated_at
+BEFORE UPDATE ON enrollment
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
